@@ -1,4 +1,4 @@
-name: Build Telegram Desktop (Windows x64) V2
+name: Build Telegram Desktop (Windows x64) V3
 
 on:
   workflow_dispatch:
@@ -24,6 +24,9 @@ jobs:
       TBUILD: "${{ github.workspace }}\\TBuild"
       LibrariesPath: "${{ github.workspace }}\\TBuild\\Libraries\\win64"
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      # [FIX] windows-latest الان VS 2026 (MSVC 14.52) داره و dav1d باهاش کامپایل نمیشه.
+      # تیم تلگرام توی canary.yml همین toolset رو pin کرده.
+      TOOLSET: "14.44"
 
     defaults:
       run:
@@ -33,19 +36,14 @@ jobs:
       - name: Free up runner disk space
         shell: pwsh
         run: |
-          Write-Host "Freeing disk space..."
+          Write-Host "Free on C: before: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
           Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
-          wsl --shutdown 2> $null
-          # حذف پوشه‌های حجیم غیرضروری (بدون پاک کردن ابزارهای حیاتی مثل Python)
-          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
+          # [FIX] پوشه dotnet و VisualStudio\Packages رو دیگه پاک نمیکنیم؛ نصب ATL به installer نیاز داره.
+          Remove-Item "C:\Android\android-sdk", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item "C:\ghcup", "C:\cabal", "C:\vcpkg" -Recurse -Force -ErrorAction SilentlyContinue
-          
-          # حذف جاوا، روبی و گو از toolcache (نگه‌داشتن پایتون)
           Remove-Item "C:\hostedtoolcache\windows\Java*", "C:\hostedtoolcache\windows\Ruby", "C:\hostedtoolcache\windows\go" -Recurse -Force -ErrorAction SilentlyContinue
-          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          Write-Host "Space available: $((Get-PSDrive C).Free / 1GB) GB"
+          Write-Host "Free on C: after: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
 
-      # اضافه کردن پایتون برای اطمینان کامل
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -61,7 +59,8 @@ jobs:
         with:
           repository: 'telegramdesktop/tdesktop'
           ref: ${{ github.event.inputs.git_ref || 'dev' }}
-          submodules: recursive
+          # [FIX] غیر recursive: ویندوز به submodule های تو در تو (cppgir از gitlab) نیازی نداره.
+          submodules: true
           path: ${{ env.TBUILD }}\tdesktop
           fetch-depth: 1
 
@@ -77,37 +76,149 @@ jobs:
 
           echo "$(sha256sum $TBUILD/tdesktop/$PREPARE_PATH | awk '{ print $1 }')" > CACHE_KEY.txt
           echo "$SDK" >> CACHE_KEY.txt
+          echo "$TOOLSET" >> CACHE_KEY.txt
           echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
 
-      - name: Setup MSVC Native Tools
-        uses: ilammy/msvc-dev-cmd@v1
+          # [FIX] prepare.py بعضی جاها cherry-pick میکنه و بدون هویت git خطا میده (از canary).
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      # [FIX] ATL مخصوص toolset 14.44 (برای ساخت dump_syms در breakpad). از canary.yml کپی شده.
+      - name: Visual Studio ATL component
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $setup = Join-Path $installer 'setup.exe'
+          if (-not (Test-Path $vswhere) -or -not (Test-Path $setup)) {
+            throw "Visual Studio Installer is incomplete at $installer."
+          }
+          $toolsComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64'
+          $atlComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+          $path = @(& $vswhere -latest -products '*' -requires $toolsComponent -property installationPath)[0]
+          if (-not $path) {
+            throw "No Visual Studio instance provides $toolsComponent."
+          }
+          $toolset = Get-ChildItem (Join-Path $path 'VC\Tools\MSVC') -Directory `
+            | Where-Object { $_.Name -like '14.44.*' } `
+            | Sort-Object Name -Descending `
+            | Select-Object -First 1
+          if (-not $toolset) {
+            throw "The selected Visual Studio instance has no 14.44 toolset."
+          }
+          $header = Join-Path $toolset.FullName 'atlmfc\include\atlbase.h'
+          if (Test-Path $header) {
+            Write-Host "ATL is already installed for $($toolset.Name)."
+            exit 0
+          }
+          $process = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            'modify',
+            '--installPath', "`"$path`"",
+            '--add', $atlComponent,
+            '--quiet', '--norestart', '--nocache'
+          )
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Visual Studio Installer exited with $($process.ExitCode)."
+          }
+          if (-not (Test-Path $header)) {
+            throw "$atlComponent completed without installing $header."
+          }
+
+      # [FIX] همون action و commit ای که canary.yml رسمی استفاده میکنه، با toolset ثابت 14.44.
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
         with:
           arch: x64
           sdk: ${{ env.SDK }}
+          toolset: ${{ env.TOOLSET }}
 
-      - name: Restore/Save ThirdParty Cache
-        uses: actions/cache@v4
+      - name: Verify Visual Studio ATL component
+        shell: pwsh
+        run: |
+          Write-Host "VCToolsInstallDir = $env:VCToolsInstallDir"
+          $atlInclude = Join-Path $env:VCToolsInstallDir 'atlmfc\include'
+          $header = Join-Path $atlInclude 'atlbase.h'
+          if (-not (Test-Path $header)) {
+            throw "The selected toolset has no ATL header at $header."
+          }
+          if (($env:INCLUDE -split ';') -notcontains $atlInclude) {
+            throw "The selected toolset did not add $atlInclude to INCLUDE."
+          }
+
+      # [FIX] این مرحله توی workflow شما نبود، ولی توی win.yml و canary هست.
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      # [FIX] کش به صورت restore/save جدا: با actions/cache معمولی اگر job fail یا timeout بشه
+      # هیچ چیز ذخیره نمیشه و ساعتها بیلد کتابخانه ها از بین میره.
+      - name: ThirdParty cache (restore)
+        id: cache-third-party
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.TBUILD }}\ThirdParty
-          key: ${{ runner.os }}-x64-third-party-${{ env.CACHE_KEY }}
-          restore-keys: ${{ runner.os }}-x64-third-party-
+          key: ${{ runner.os }}-x64-third-party-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-x64-third-party-t${{ env.TOOLSET }}-
 
-      - name: Restore/Save Libraries Cache
-        uses: actions/cache@v4
+      # کلید شامل run_id هست تا هر بار بشه پیشرفت جدید رو ذخیره کرد (کش ها تغییرناپذیرن)،
+      # و restore-keys آخرین کش موجود رو برمیگردونه.
+      - name: Libraries cache (restore)
+        id: cache-libs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.LibrariesPath }}
-          key: ${{ runner.os }}-x64-libs-${{ env.CACHE_KEY }}
-          restore-keys: ${{ runner.os }}-x64-libs-
+          key: ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
+            ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-
 
+      - name: Count finished libraries (before)
+        id: before
+        shell: bash
+        run: echo "n=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)" >> $GITHUB_OUTPUT
+
+      # سقف step کمتر از سقف job هست تا وقت برای prune و ذخیره کش بمونه.
       - name: Build Libraries (Release only)
+        id: libs
+        timeout-minutes: 320
         run: |
           set CARGO_INCREMENTAL=0
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
-      - name: Clean up temporary build files
+      - name: Count finished libraries (after)
+        id: after
+        if: always()
         shell: bash
         run: |
-          find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+          N=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)
+          echo "Finished libraries: before=${{ steps.before.outputs.n }} after=$N"
+          if [ "$N" != "${{ steps.before.outputs.n }}" ]; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Clean up temporary build files
+        if: always()
+        shell: bash
+        run: |
+          find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' ')' -type f ')' -o -empty ')' -delete
+
+      - name: Save ThirdParty cache
+        if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
+
+      # حتی اگر libs fail یا timeout شد، کتابخانه های تمام شده ذخیره میشن؛ دفعه بعد ادامه میده.
+      - name: Save Libraries cache
+        if: always() && steps.after.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
 
       - name: Telegram Desktop Configure & Build
         run: |
