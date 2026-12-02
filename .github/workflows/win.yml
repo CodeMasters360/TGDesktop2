@@ -82,9 +82,6 @@ jobs:
           # [FIX] prepare.py بعضی جاها cherry-pick میکنه و بدون هویت git خطا میده (از canary).
           git config --global user.email "you@example.com"
           git config --global user.name "Sample"
-          git config --global http.postBuffer 524288000
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 60
 
       # [FIX] ATL مخصوص toolset 14.44 (برای ساخت dump_syms در breakpad). از canary.yml کپی شده.
       - name: Visual Studio ATL component
@@ -180,32 +177,6 @@ jobs:
         id: before
         shell: bash
         run: echo "n=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)" >> $GITHUB_OUTPUT
-
-      # [FIX] پایداری DNS و شبکه برای جلوگیری از ارور Could not resolve host: github.com
-      - name: Fix DNS & Network Stability
-        shell: pwsh
-        run: |
-          Write-Host "Configuring reliable DNS resolvers..."
-          $adapter = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
-          if ($adapter) {
-            Write-Host "Setting DNS (Cloudflare & Google) on adapter: $($adapter.Name)"
-            Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses ('1.1.1.1', '8.8.8.8', '168.63.129.16')
-          }
-          Clear-DnsClientCache
-
-          $resolved = $false
-          for ($i = 1; $i -le 6; $i++) {
-            try {
-              $ip = [System.Net.Dns]::GetHostAddresses("github.com")[0].IPAddressToString
-              Write-Host "Successfully resolved github.com -> $ip"
-              $resolved = $true
-              break
-            } catch {
-              Write-Warning "Waiting for DNS resolution... ($i/6)"
-              Start-Sleep -Seconds 3
-            }
-          }
-          if (-not $resolved) { throw "DNS resolution failed for github.com" }
 
       # سقف step کمتر از سقف job هست تا وقت برای prune و ذخیره کش بمونه.
       - name: Build Libraries (Release only)
