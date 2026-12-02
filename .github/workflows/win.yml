@@ -102,7 +102,7 @@ jobs:
       - name: Build Libraries (Release only)
         run: |
           set CARGO_INCREMENTAL=0
-          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-debug silent
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Clean up temporary build files
         shell: bash
