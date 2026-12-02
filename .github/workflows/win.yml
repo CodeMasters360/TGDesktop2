@@ -1,0 +1,143 @@
+name: Build Telegram Desktop (Windows x64) V2
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: 'Branch or Tag from telegramdesktop/tdesktop'
+        required: true
+        default: 'dev'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Build
+    runs-on: windows-latest
+    timeout-minutes: 360 # سقف ۶ ساعته پلن رایگان
+
+    env:
+      TBUILD: "${{ github.workspace }}\\TBuild"
+      LibrariesPath: "${{ github.workspace }}\\TBuild\\Libraries\\win64"
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Free up runner disk space
+        shell: pwsh
+        run: |
+          Write-Host "Freeing disk space..."
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\*", "C:\hostedtoolcache\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Space available: $((Get-PSDrive C).Free / 1GB) GB"
+
+      - name: Prepare directories
+        run: |
+          mkdir "%USERPROFILE%\TBuild\Libraries"
+          mklink /d "%GITHUB_WORKSPACE%\TBuild" "%USERPROFILE%\TBuild"
+
+      - name: Clone Official Telegram Desktop
+        uses: actions/checkout@v4
+        with:
+          repository: 'telegramdesktop/tdesktop'
+          ref: ${{ github.event.inputs.git_ref || 'dev' }}
+          submodules: recursive
+          path: ${{ env.TBUILD }}\tdesktop
+          fetch-depth: 1
+
+      - name: Setup environment and keys
+        shell: bash
+        run: |
+          DOCPATH="$TBUILD/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          # Patch CMake to avoid PDB issues
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          echo "$(sha256sum $TBUILD/tdesktop/$PREPARE_PATH | awk '{ print $1 }')" > CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+      - name: Setup MSVC Native Tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+
+      - name: Restore/Save ThirdParty Cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-x64-third-party-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-x64-third-party-
+
+      - name: Restore/Save Libraries Cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-x64-libs-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-x64-libs-
+
+      - name: Build Libraries (Release only)
+        run: |
+          set CARGO_INCREMENTAL=0
+          :: فقط لایبرری‌های Release ساخته می‌شوند تا زمان به نصف کاهش یابد
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-debug silent
+
+      - name: Clean up temporary build files
+        shell: bash
+        run: |
+          find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+
+      - name: Telegram Desktop Configure & Build
+        run: |
+          cd %TBUILD%\tdesktop\Telegram
+
+          :: تنظیمات بهینه‌شده برای جلوگیری از کمبود رم (بدون LTO و بدون PDB سنگین)
+          call configure.bat ^
+            x64 ^
+            -D TDESKTOP_API_TEST=ON ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D DESKTOP_APP_ENABLE_LTO=OFF ^
+            -D DESKTOP_APP_NO_PDB=ON ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
+
+          cmake --build ..\out --config Release --parallel
+
+      - name: Prepare Artifacts
+        shell: pwsh
+        run: |
+          $outPath = "${{ env.TBUILD }}\tdesktop\out\Release"
+          New-Item -ItemType Directory -Force -Path "release_files"
+          Move-Item "$outPath\Telegram.exe" "release_files\"
+          if (Test-Path "$outPath\Updater.exe") {
+            Move-Item "$outPath\Updater.exe" "release_files\"
+          }
+          Compress-Archive -Path "release_files\*" -DestinationPath "Telegram-Windows-x64.zip"
+
+      - name: Create Tag & GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ github.run_id }}
+          name: Telegram Desktop Build #${{ github.run_number }}
+          body: |
+            بیلد خودکار تلگرام دسکتاپ بر پایه آخرین سورس رسمی
+            - معماری: Windows x64
+            - نوع بیلد: Release (No-LTO)
+          files: |
+            Telegram-Windows-x64.zip
+            release_files/Telegram.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
