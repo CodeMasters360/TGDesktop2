@@ -18,7 +18,7 @@ jobs:
   build-windows:
     name: Windows x64 Build
     runs-on: windows-latest
-    timeout-minutes: 360 # سقف ۶ ساعته پلن رایگان
+    timeout-minutes: 360
 
     env:
       TBUILD: "${{ github.workspace }}\\TBuild"
@@ -36,10 +36,20 @@ jobs:
           Write-Host "Freeing disk space..."
           Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
           wsl --shutdown 2> $null
+          # حذف پوشه‌های حجیم غیرضروری (بدون پاک کردن ابزارهای حیاتی مثل Python)
           Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\*", "C:\hostedtoolcache\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\vcpkg" -Recurse -Force -ErrorAction SilentlyContinue
+          
+          # حذف جاوا، روبی و گو از toolcache (نگه‌داشتن پایتون)
+          Remove-Item "C:\hostedtoolcache\windows\Java*", "C:\hostedtoolcache\windows\Ruby", "C:\hostedtoolcache\windows\go" -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host "Space available: $((Get-PSDrive C).Free / 1GB) GB"
+
+      # اضافه کردن پایتون برای اطمینان کامل
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
       - name: Prepare directories
         run: |
@@ -92,7 +102,6 @@ jobs:
       - name: Build Libraries (Release only)
         run: |
           set CARGO_INCREMENTAL=0
-          :: فقط لایبرری‌های Release ساخته می‌شوند تا زمان به نصف کاهش یابد
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-debug silent
 
       - name: Clean up temporary build files
@@ -104,7 +113,6 @@ jobs:
         run: |
           cd %TBUILD%\tdesktop\Telegram
 
-          :: تنظیمات بهینه‌شده برای جلوگیری از کمبود رم (بدون LTO و بدون PDB سنگین)
           call configure.bat ^
             x64 ^
             -D TDESKTOP_API_TEST=ON ^
