@@ -1,0 +1,268 @@
+name: Build Telegram Desktop (Windows x64) V4 new
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: 'Branch or Tag from telegramdesktop/tdesktop'
+        required: true
+        default: 'dev'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Build
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    # TBUILD و LibrariesPath توی مرحله "Prepare directories" با GITHUB_ENV تنظیم میشن.
+    env:
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      TOOLSET: "14.44"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Disk report (start)
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object {
+            Write-Host ("{0}: free {1:N1} GB, used {2:N1} GB" -f $_.Name, ($_.Free / 1GB), ($_.Used / 1GB))
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # همون چیدمان رسمی win.yml/canary.yml: TBUILD یک symlink داخل workspace هست
+      # (چون actions/checkout فقط داخل workspace اجازه میده) و مقصد symlink اینجا D:\TBuild هست.
+      # prepare.py با realpath مسیر واقعی رو حساب میکنه، پس همه چیز (Libraries، ThirdParty، out)
+      # روی D: ساخته میشه و مسیر کوتاه میمونه.
+      - name: Prepare directories
+        run: |
+          mkdir D:\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild D:\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Clone Official Telegram Desktop
+        uses: actions/checkout@v4
+        with:
+          repository: 'telegramdesktop/tdesktop'
+          ref: ${{ github.event.inputs.git_ref || 'dev' }}
+          # مثل win.yml رسمی: recursive (قبلا اشتباها غیر recursive گذاشته بودم).
+          submodules: recursive
+          path: ${{ env.TBUILD }}\tdesktop
+
+      - name: First set up
+        shell: bash
+        run: |
+          DOCPATH="$TBUILD/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          # Patch CMake to avoid PDB issues
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          echo "$(sha256sum $TBUILD/tdesktop/$PREPARE_PATH | awk '{ print $1 }')" > CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "$TOOLSET" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+          # prepare.py runs git cherry-pick internally and requires a git identity
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      # ATL مخصوص MSVC 14.44 (کپی از canary.yml)
+      - name: Visual Studio ATL component
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $setup = Join-Path $installer 'setup.exe'
+          if (-not (Test-Path $vswhere) -or -not (Test-Path $setup)) {
+            throw "Visual Studio Installer is incomplete at $installer."
+          }
+          $toolsComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64'
+          $atlComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+          $path = @(& $vswhere -latest -products '*' -requires $toolsComponent -property installationPath)[0]
+          if (-not $path) {
+            throw "No Visual Studio instance provides $toolsComponent."
+          }
+          $toolset = Get-ChildItem (Join-Path $path 'VC\Tools\MSVC') -Directory `
+            | Where-Object { $_.Name -like '14.44.*' } `
+            | Sort-Object Name -Descending `
+            | Select-Object -First 1
+          if (-not $toolset) {
+            throw "The selected Visual Studio instance has no 14.44 toolset."
+          }
+          $header = Join-Path $toolset.FullName 'atlmfc\include\atlbase.h'
+          if (Test-Path $header) {
+            Write-Host "ATL is already installed for $($toolset.Name)."
+            exit 0
+          }
+          $process = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            'modify',
+            '--installPath', "`"$path`"",
+            '--add', $atlComponent,
+            '--quiet', '--norestart', '--nocache'
+          )
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Visual Studio Installer exited with $($process.ExitCode)."
+          }
+          if (-not (Test-Path $header)) {
+            throw "$atlComponent completed without installing $header."
+          }
+
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: ${{ env.TOOLSET }}
+
+      - name: Verify Visual Studio ATL component
+        shell: pwsh
+        run: |
+          Write-Host "VCToolsInstallDir = $env:VCToolsInstallDir"
+          $atlInclude = Join-Path $env:VCToolsInstallDir 'atlmfc\include'
+          $header = Join-Path $atlInclude 'atlbase.h'
+          if (-not (Test-Path $header)) {
+            throw "The selected toolset has no ATL header at $header."
+          }
+          if (($env:INCLUDE -split ';') -notcontains $atlInclude) {
+            throw "The selected toolset did not add $atlInclude to INCLUDE."
+          }
+
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      # کش ها قبلا با مسیر C:\Users\runneradmin\TBuild ذخیره شدن و مسیر مطلق C: داخلشون هست
+      # (فایل های .pc، venv پایتون و ...). prepare.py کتابخانه های داخل cache_keys رو دوباره نمیسازه،
+      # پس باید اون کش های قدیمی هرگز restore نشن. به همین دلیل "onD" توی کلیدها هست.
+      - name: ThirdParty cache (restore)
+        id: cache-third-party
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-x64-onD-third-party-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-x64-onD-third-party-t${{ env.TOOLSET }}-
+
+      - name: Libraries cache (restore)
+        id: cache-libs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
+            ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-
+
+      - name: Count finished libraries (before)
+        id: before
+        shell: bash
+        run: echo "n=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)" >> $GITHUB_OUTPUT
+
+      - name: Build Libraries (Release only)
+        id: libs
+        timeout-minutes: 320
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Count finished libraries (after)
+        id: after
+        if: always()
+        shell: bash
+        run: |
+          N=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)
+          echo "Finished libraries: before=${{ steps.before.outputs.n }} after=$N"
+          if [ "$N" != "${{ steps.before.outputs.n }}" ]; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Free up some disk space
+        if: always()
+        shell: bash
+        run: |
+          if [ ! -d "$LibrariesPath" ]; then
+            echo "No libraries directory at $LibrariesPath, nothing to prune."
+            exit 0
+          fi
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' ')' -type f ')' -o -empty ')' -delete
+
+      - name: ThirdParty cache (save)
+        if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
+
+      # حتی اگر مرحله کتابخانه ها fail یا timeout بشه، کتابخانه های تمام شده ذخیره میشن.
+      - name: Libraries cache (save)
+        if: always() && steps.after.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
+      - name: Telegram Desktop Configure & Build
+        run: |
+          cd /d %TBUILD%\tdesktop\Telegram
+
+          call configure.bat ^
+            x64 ^
+            -D TDESKTOP_API_TEST=ON ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D DESKTOP_APP_ENABLE_LTO=OFF ^
+            -D DESKTOP_APP_NO_PDB=ON ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
+
+          cmake --build ..\out --config Release --parallel
+
+      - name: Disk report (end)
+        if: always()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object {
+            Write-Host ("{0}: free {1:N1} GB, used {2:N1} GB" -f $_.Name, ($_.Free / 1GB), ($_.Used / 1GB))
+          }
+
+      - name: Prepare Artifacts
+        shell: pwsh
+        run: |
+          $outPath = "${{ env.TBUILD }}\tdesktop\out\Release"
+          New-Item -ItemType Directory -Force -Path "release_files"
+          Move-Item "$outPath\Telegram.exe" "release_files\"
+          if (Test-Path "$outPath\Updater.exe") {
+            Move-Item "$outPath\Updater.exe" "release_files\"
+          }
+          Compress-Archive -Path "release_files\*" -DestinationPath "Telegram-Windows-x64.zip"
+
+      - name: Create Tag & GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ github.run_id }}
+          name: Telegram Desktop Build #${{ github.run_number }}
+          body: |
+            Automated Telegram Desktop Build
+            - Architecture: Windows x64
+            - Type: Release (No-LTO)
+          files: |
+            Telegram-Windows-x64.zip
+            release_files/Telegram.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
