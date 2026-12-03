@@ -52,7 +52,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Prepare D: workspace directories
+      - name: Prepare D workspace directories
         run: |
           mkdir "D:\Temp" 2>nul
           mkdir "D:\TBuild\Libraries" 2>nul
