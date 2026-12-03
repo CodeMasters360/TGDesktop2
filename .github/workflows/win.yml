@@ -21,45 +21,49 @@ jobs:
     timeout-minutes: 360
 
     env:
-      TBUILD: "${{ github.workspace }}\\TBuild"
-      LibrariesPath: "${{ github.workspace }}\\TBuild\\Libraries\\win64"
+      # Build directory and libraries relocated to Drive D: (220 GB free space)
+      TBUILD: "D:\\TBuild"
+      LibrariesPath: "D:\\TBuild\\Libraries\\win64"
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
-      # [FIX] windows-latest الان VS 2026 (MSVC 14.52) داره و dav1d باهاش کامپایل نمیشه.
-      # تیم تلگرام توی canary.yml همین toolset رو pin کرده.
+      # windows-latest default toolset has dav1d compile issues; pinned to 14.44 (matches canary.yml)
       TOOLSET: "14.44"
+      # Prevent MSVC linker from exhausting C: space by redirecting temp storage to D:
+      TEMP: "D:\\Temp"
+      TMP: "D:\\Temp"
 
     defaults:
       run:
         shell: cmd
 
     steps:
-      - name: Free up runner disk space
+      - name: Free up disk space on C:
         shell: pwsh
         run: |
-          Write-Host "Free on C: before: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
+          Write-Host "Free space on C: before cleanup: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
           Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
-          # [FIX] پوشه dotnet و VisualStudio\Packages رو دیگه پاک نمیکنیم؛ نصب ATL به installer نیاز داره.
-          Remove-Item "C:\Android\android-sdk", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "C:\ghcup", "C:\cabal", "C:\vcpkg" -Recurse -Force -ErrorAction SilentlyContinue
+          # Remove heavy unused runtimes & SDKs from C:
+          Remove-Item "C:\Android", "C:\Program Files (x86)\Android", "C:\Miniconda", "C:\msys64", "C:\ghcup", "C:\cabal", "C:\vcpkg" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item "C:\hostedtoolcache\windows\Java*", "C:\hostedtoolcache\windows\Ruby", "C:\hostedtoolcache\windows\go" -Recurse -Force -ErrorAction SilentlyContinue
-          Write-Host "Free on C: after: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
+          Write-Host "Free space on C: after cleanup: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Prepare directories
+      - name: Prepare D: workspace directories
         run: |
-          mkdir "%USERPROFILE%\TBuild\Libraries"
-          mklink /d "%GITHUB_WORKSPACE%\TBuild" "%USERPROFILE%\TBuild"
+          mkdir "D:\Temp" 2>nul
+          mkdir "D:\TBuild\Libraries" 2>nul
+          mklink /d "%GITHUB_WORKSPACE%\TBuild" "D:\TBuild"
 
       - name: Clone Official Telegram Desktop
         uses: actions/checkout@v4
         with:
           repository: 'telegramdesktop/tdesktop'
           ref: ${{ github.event.inputs.git_ref || 'dev' }}
-          # [FIX] غیر recursive: ویندوز به submodule های تو در تو (cppgir از gitlab) نیازی نداره.
+          # Non-recursive submodule clone (cppgir from gitlab is unnecessary for Windows)
           submodules: true
           path: ${{ env.TBUILD }}\tdesktop
           fetch-depth: 1
@@ -79,11 +83,11 @@ jobs:
           echo "$TOOLSET" >> CACHE_KEY.txt
           echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
 
-          # [FIX] prepare.py بعضی جاها cherry-pick میکنه و بدون هویت git خطا میده (از canary).
+          # prepare.py runs git cherry-pick internally and requires a git identity
           git config --global user.email "you@example.com"
           git config --global user.name "Sample"
 
-      # [FIX] ATL مخصوص toolset 14.44 (برای ساخت dump_syms در breakpad). از canary.yml کپی شده.
+      # Install MSVC 14.44 ATL component (required for breakpad dump_syms)
       - name: Visual Studio ATL component
         shell: pwsh
         run: |
@@ -124,7 +128,6 @@ jobs:
             throw "$atlComponent completed without installing $header."
           }
 
-      # [FIX] همون action و commit ای که canary.yml رسمی استفاده میکنه، با toolset ثابت 14.44.
       - name: Native Tools Command Prompt
         uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
         with:
@@ -145,27 +148,23 @@ jobs:
             throw "The selected toolset did not add $atlInclude to INCLUDE."
           }
 
-      # [FIX] این مرحله توی workflow شما نبود، ولی توی win.yml و canary هست.
-      - name: NuGet sources
+      - name: Configure NuGet sources
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
-      # [FIX] کش به صورت restore/save جدا: با actions/cache معمولی اگر job fail یا timeout بشه
-      # هیچ چیز ذخیره نمیشه و ساعتها بیلد کتابخانه ها از بین میره.
-      - name: ThirdParty cache (restore)
+      # Standalone restore/save avoids losing finished library builds on timeout or failure
+      - name: Restore ThirdParty cache
         id: cache-third-party
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ runner.os }}-x64-third-party-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}
           restore-keys: ${{ runner.os }}-x64-third-party-t${{ env.TOOLSET }}-
 
-      # کلید شامل run_id هست تا هر بار بشه پیشرفت جدید رو ذخیره کرد (کش ها تغییرناپذیرن)،
-      # و restore-keys آخرین کش موجود رو برمیگردونه.
-      - name: Libraries cache (restore)
+      - name: Restore Libraries cache
         id: cache-libs
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-${{ github.run_id }}
@@ -173,12 +172,11 @@ jobs:
             ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
             ${{ runner.os }}-x64-libs-t${{ env.TOOLSET }}-
 
-      - name: Count finished libraries (before)
+      - name: Count completed libraries (before build)
         id: before
         shell: bash
         run: echo "n=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)" >> $GITHUB_OUTPUT
 
-      # سقف step کمتر از سقف job هست تا وقت برای prune و ذخیره کش بمونه.
       - name: Build Libraries (Release only)
         id: libs
         timeout-minutes: 320
@@ -186,7 +184,7 @@ jobs:
           set CARGO_INCREMENTAL=0
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
-      - name: Count finished libraries (after)
+      - name: Count completed libraries (after build)
         id: after
         if: always()
         shell: bash
@@ -199,7 +197,7 @@ jobs:
             echo "changed=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Clean up temporary build files
+      - name: Clean up temporary library build files
         if: always()
         shell: bash
         run: |
@@ -207,22 +205,21 @@ jobs:
 
       - name: Save ThirdParty cache
         if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/save@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
 
-      # حتی اگر libs fail یا timeout شد، کتابخانه های تمام شده ذخیره میشن؛ دفعه بعد ادامه میده.
       - name: Save Libraries cache
         if: always() && steps.after.outputs.changed == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/save@v4
         with:
           path: ${{ env.LibrariesPath }}
           key: ${{ steps.cache-libs.outputs.cache-primary-key }}
 
       - name: Telegram Desktop Configure & Build
         run: |
-          cd %TBUILD%\tdesktop\Telegram
+          cd /d %TBUILD%\tdesktop\Telegram
 
           call configure.bat ^
             x64 ^
@@ -252,9 +249,10 @@ jobs:
           tag_name: build-${{ github.run_number }}-${{ github.run_id }}
           name: Telegram Desktop Build #${{ github.run_number }}
           body: |
-            بیلد خودکار تلگرام دسکتاپ بر پایه آخرین سورس رسمی
-            - معماری: Windows x64
-            - نوع بیلد: Release (No-LTO)
+            Automated Telegram Desktop Build
+            - Architecture: Windows x64
+            - Type: Release (No-LTO)
+            - Workspace: Drive D (220 GB scratch disk)
           files: |
             Telegram-Windows-x64.zip
             release_files/Telegram.exe
