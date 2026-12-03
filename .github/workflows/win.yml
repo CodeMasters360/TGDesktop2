@@ -36,7 +36,7 @@ jobs:
         shell: cmd
 
     steps:
-      - name: Free up disk space on C:
+      - name: Free up disk space on C
         shell: pwsh
         run: |
           Write-Host "Free space on C: before cleanup: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB"
