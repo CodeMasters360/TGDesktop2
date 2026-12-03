@@ -1,0 +1,121 @@
+name: Inspect Runner Disk Usage (Windows x64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect-disk:
+    name: Inspect Disk Space & Directories
+    runs-on: windows-latest
+
+    steps:
+      - name: Runner Drive Summary
+        shell: pwsh
+        run: |
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "               OVERALL DRIVE USAGE                  " -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, 
+            @{Name="Used (GB)"; Expression={[math]::Round(($_.Used / 1GB), 2)}}, 
+            @{Name="Free (GB)"; Expression={[math]::Round(($_.Free / 1GB), 2)}}, 
+            @{Name="Total (GB)"; Expression={[math]::Round((($_.Used + $_.Free) / 1GB), 2)}} | Format-Table -AutoSize
+
+      - name: Measure Common SDKs & Pre-installed Frameworks
+        shell: pwsh
+        run: |
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "       KNOWN SDKS & PRE-INSTALLED TOOLS SIZE        " -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+
+          $targetPaths = @(
+            "C:\Android",
+            "C:\Android\android-sdk",
+            "C:\hostedtoolcache",
+            "C:\hostedtoolcache\windows",
+            "C:\Miniconda",
+            "C:\msys64",
+            "C:\vcpkg",
+            "C:\ghcup",
+            "C:\cabal",
+            "C:\ProgramData\DockerDesktop",
+            "$env:USERPROFILE\.cargo",
+            "$env:USERPROFILE\.rustup",
+            "$env:LOCALAPPDATA\Docker",
+            "$env:LOCALAPPDATA\Android",
+            "C:\Program Files\dotnet",
+            "C:\Program Files (x86)\Android"
+          )
+
+          $results = foreach ($path in $targetPaths) {
+            if (Test-Path -LiteralPath $path) {
+              $sizeBytes = (Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue | 
+                Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue).Sum
+              [PSCustomObject]@{
+                Status    = "Installed"
+                Size_GB   = [math]::Round(($sizeBytes / 1GB), 2)
+                Size_MB   = [math]::Round(($sizeBytes / 1MB), 2)
+                Directory = $path
+              }
+            } else {
+              [PSCustomObject]@{
+                Status    = "Not Found"
+                Size_GB   = 0
+                Size_MB   = 0
+                Directory = $path
+              }
+            }
+          }
+
+          $results | Sort-Object -Property Size_GB -Descending | Format-Table -AutoSize
+
+      - name: Top-level Breakdown of C:\
+        shell: pwsh
+        run: |
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "            ROOT DIRECTORIES ON C:\                 " -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+
+          $dirs = Get-ChildItem -Path "C:\" -Directory -Force -ErrorAction SilentlyContinue
+
+          $results = foreach ($d in $dirs) {
+            $measure = Get-ChildItem -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue | 
+                       Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue
+            $sum = if ($null -eq $measure.Sum) { 0 } else { $measure.Sum }
+
+            [PSCustomObject]@{
+              Directory = $d.FullName
+              Size_GB   = [math]::Round(($sum / 1GB), 2)
+              Size_MB   = [math]::Round(($sum / 1MB), 2)
+            }
+          }
+
+          $results | Sort-Object -Property Size_GB -Descending | Format-Table -AutoSize
+
+      - name: Deep Breakdown of Hosted Tool Cache
+        shell: pwsh
+        run: |
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "        C:\hostedtoolcache\windows BREAKDOWN        " -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+
+          $cachePath = "C:\hostedtoolcache\windows"
+          if (Test-Path $cachePath) {
+            $tools = Get-ChildItem -Path $cachePath -Directory -Force -ErrorAction SilentlyContinue
+
+            $results = foreach ($tool in $tools) {
+              $measure = Get-ChildItem -LiteralPath $tool.FullName -Recurse -Force -ErrorAction SilentlyContinue | 
+                         Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue
+              $sum = if ($null -eq $measure.Sum) { 0 } else { $measure.Sum }
+
+              [PSCustomObject]@{
+                Tool    = $tool.Name
+                Size_GB = [math]::Round(($sum / 1GB), 2)
+                Size_MB = [math]::Round(($sum / 1MB), 2)
+                Path    = $tool.FullName
+              }
+            }
+
+            $results | Sort-Object -Property Size_GB -Descending | Format-Table -AutoSize
+          } else {
+            Write-Host "Directory $cachePath not found."
+          }
