@@ -20,7 +20,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 360
 
-    # TBUILD و LibrariesPath توی مرحله "Prepare directories" با GITHUB_ENV تنظیم میشن.
+    # TBUILD and LibrariesPath are set in the "Prepare directories" step using GITHUB_ENV.
     env:
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
       TOOLSET: "14.44"
@@ -42,10 +42,9 @@ jobs:
         with:
           python-version: '3.11'
 
-      # همون چیدمان رسمی win.yml/canary.yml: TBUILD یک symlink داخل workspace هست
-      # (چون actions/checkout فقط داخل workspace اجازه میده) و مقصد symlink اینجا D:\TBuild هست.
-      # prepare.py با realpath مسیر واقعی رو حساب میکنه، پس همه چیز (Libraries، ThirdParty، out)
-      # روی D: ساخته میشه و مسیر کوتاه میمونه.
+      # Same layout as official win.yml/canary.yml: TBUILD is a symlink inside the workspace
+      # and the symlink target here is D:\TBuild.
+      # prepare.py calculates the real path using realpath, so everything is built on D: and the path stays short.
       - name: Prepare directories
         run: |
           mkdir D:\TBuild\Libraries
@@ -58,7 +57,6 @@ jobs:
         with:
           repository: 'telegramdesktop/tdesktop'
           ref: ${{ github.event.inputs.git_ref || 'dev' }}
-          # مثل win.yml رسمی: recursive (قبلا اشتباها غیر recursive گذاشته بودم).
           submodules: recursive
           path: ${{ env.TBUILD }}\tdesktop
 
@@ -81,7 +79,7 @@ jobs:
           git config --global user.email "you@example.com"
           git config --global user.name "Sample"
 
-      # ATL مخصوص MSVC 14.44 (کپی از canary.yml)
+      # ATL specific to MSVC 14.44
       - name: Visual Studio ATL component
         shell: pwsh
         run: |
@@ -147,9 +145,6 @@ jobs:
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
-      # کش ها قبلا با مسیر C:\Users\runneradmin\TBuild ذخیره شدن و مسیر مطلق C: داخلشون هست
-      # (فایل های .pc، venv پایتون و ...). prepare.py کتابخانه های داخل cache_keys رو دوباره نمیسازه،
-      # پس باید اون کش های قدیمی هرگز restore نشن. به همین دلیل "onD" توی کلیدها هست.
       - name: ThirdParty cache (restore)
         id: cache-third-party
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -168,20 +163,26 @@ jobs:
             ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
             ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-
 
-      # ترمیم کش قبلی: اون کش با پاک سازی اشتباه ذخیره شده و wallet_engine.cpp و سورس tlottie و
-      # wallet-engine توش نیست، ولی کلید مرحله ها هنوز معتبره و prepare.py اونها رو SKIP میکنه.
-      # با حذف کلید این سه مرحله فقط همین سه مرحله دوباره ساخته میشن (نه کل کتابخانه ها).
-      # این مرحله باید قبل از شمارش "before" باشه تا کش جدید ذخیره بشه.
+      # Automatic repair of incomplete caches: checking the integrity of desktop sources and Rust dependencies
       - name: Repair cache missing the generated Rust sources
         shell: bash
         run: |
           KEYS="$LibrariesPath/cache_keys"
           GEN="$LibrariesPath/tdesktop_rust/out/src/wallet_engine/wallet_engine.cpp"
-          if [ -f "$KEYS/tdesktop_rust" ] && [ ! -f "$GEN" ]; then
-            echo "wallet_engine.cpp is missing from the restored cache: forcing rebuild of tlottie, wallet-engine, tdesktop_rust."
-            rm -f "$KEYS/tlottie" "$KEYS/wallet-engine" "$KEYS/tdesktop_rust"
-          else
-            echo "Nothing to repair."
+          
+          if [ -d "$KEYS" ]; then
+            REBUILD_NEEDED=false
+            if [ -f "$KEYS/tdesktop_rust" ] && [ ! -f "$GEN" ]; then REBUILD_NEEDED=true; fi
+            if [ -f "$KEYS/tinyasr" ] && [ ! -f "$LibrariesPath/tinyasr/Cargo.toml" ]; then REBUILD_NEEDED=true; fi
+            if [ -f "$KEYS/tinylid" ] && [ ! -f "$LibrariesPath/tinylid/Cargo.toml" ]; then REBUILD_NEEDED=true; fi
+            if [ -f "$KEYS/tlottie" ] && [ ! -f "$LibrariesPath/tlottie/Cargo.toml" ]; then REBUILD_NEEDED=true; fi
+
+            if [ "$REBUILD_NEEDED" = true ]; then
+              echo "Rust sources are missing from restored cache: forcing clean rebuild of Rust crates."
+              rm -f "$KEYS/tlottie" "$KEYS/wallet-engine" "$KEYS/tinyasr" "$KEYS/tinylid" "$KEYS/tdesktop_rust"
+            else
+              echo "Rust crates cache verified and intact."
+            fi
           fi
 
       - name: Count finished libraries (before)
@@ -209,10 +210,7 @@ jobs:
             echo "changed=false" >> $GITHUB_OUTPUT
           fi
 
-      # wallet_engine.cpp (تولید شده توسط مرحله tdesktop_rust) ورودی ساخت برنامه است و با هیچ کدوم از
-      # پسوندهای نگه داشته شده نمیخونه؛ باید صریحا نگه داشته بشه. checkout های tlottie و wallet-engine هم
-      # لازمن تا مرحله tdesktop_rust بتونه دوباره ساخته بشه. (دستور از canary.yml رسمی کپی شده؛
-      # نسخه قبلی من این بخش رو اشتباها حذف کرده بود.)
+      # Fixed: Preserving tlottie, wallet-engine, tinyasr, and tinylid files to prevent cache corruption in subsequent steps
       - name: Free up some disk space
         if: always()
         shell: bash
@@ -221,7 +219,7 @@ jobs:
             echo "No libraries directory at $LibrariesPath, nothing to prune."
             exit 0
           fi
-          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ')' ')' -delete
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' -o -path '*/tinyasr/*' -o -path '*/tinylid/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ! -path '*/tinyasr/*' ! -path '*/tinylid/*' ')' ')' -delete
 
       - name: ThirdParty cache (save)
         if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
@@ -230,7 +228,6 @@ jobs:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
 
-      # حتی اگر مرحله کتابخانه ها fail یا timeout بشه، کتابخانه های تمام شده ذخیره میشن.
       - name: Libraries cache (save)
         if: always() && steps.after.outputs.changed == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
