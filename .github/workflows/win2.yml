@@ -1,4 +1,4 @@
-name: Build Telegram Desktop (Windows x64) V4 new
+name: Build Telegram Desktop (Windows x64) V5 new
 
 on:
   workflow_dispatch:
@@ -168,6 +168,22 @@ jobs:
             ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
             ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-
 
+      # ترمیم کش قبلی: اون کش با پاک سازی اشتباه ذخیره شده و wallet_engine.cpp و سورس tlottie و
+      # wallet-engine توش نیست، ولی کلید مرحله ها هنوز معتبره و prepare.py اونها رو SKIP میکنه.
+      # با حذف کلید این سه مرحله فقط همین سه مرحله دوباره ساخته میشن (نه کل کتابخانه ها).
+      # این مرحله باید قبل از شمارش "before" باشه تا کش جدید ذخیره بشه.
+      - name: Repair cache missing the generated Rust sources
+        shell: bash
+        run: |
+          KEYS="$LibrariesPath/cache_keys"
+          GEN="$LibrariesPath/tdesktop_rust/out/src/wallet_engine/wallet_engine.cpp"
+          if [ -f "$KEYS/tdesktop_rust" ] && [ ! -f "$GEN" ]; then
+            echo "wallet_engine.cpp is missing from the restored cache: forcing rebuild of tlottie, wallet-engine, tdesktop_rust."
+            rm -f "$KEYS/tlottie" "$KEYS/wallet-engine" "$KEYS/tdesktop_rust"
+          else
+            echo "Nothing to repair."
+          fi
+
       - name: Count finished libraries (before)
         id: before
         shell: bash
@@ -193,6 +209,10 @@ jobs:
             echo "changed=false" >> $GITHUB_OUTPUT
           fi
 
+      # wallet_engine.cpp (تولید شده توسط مرحله tdesktop_rust) ورودی ساخت برنامه است و با هیچ کدوم از
+      # پسوندهای نگه داشته شده نمیخونه؛ باید صریحا نگه داشته بشه. checkout های tlottie و wallet-engine هم
+      # لازمن تا مرحله tdesktop_rust بتونه دوباره ساخته بشه. (دستور از canary.yml رسمی کپی شده؛
+      # نسخه قبلی من این بخش رو اشتباها حذف کرده بود.)
       - name: Free up some disk space
         if: always()
         shell: bash
@@ -201,7 +221,7 @@ jobs:
             echo "No libraries directory at $LibrariesPath, nothing to prune."
             exit 0
           fi
-          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' ')' -type f ')' -o -empty ')' -delete
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ')' ')' -delete
 
       - name: ThirdParty cache (save)
         if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
