@@ -1,0 +1,345 @@
+name: Build Telegram Desktop (Windows x64) V6
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: 'Branch or Tag from telegramdesktop/tdesktop'
+        required: true
+        default: 'dev'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Build
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    # TBUILD and LibrariesPath are set in the "Prepare directories" step using GITHUB_ENV.
+    env:
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      TOOLSET: "14.44"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Disk report (start)
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object {
+            Write-Host ("{0}: free {1:N1} GB, used {2:N1} GB" -f $_.Name, ($_.Free / 1GB), ($_.Used / 1GB))
+          }
+
+      - name: Memory report (before pagefile)
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("Physical RAM: {0:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB))
+          Write-Host ("Commit limit (RAM + pagefile): {0:N1} GB" -f ($os.TotalVirtualMemorySize / 1MB))
+
+      # The previous run died with C3859 / C1076 and "system returned code 1455: the paging file is
+      # too small": the commit limit (RAM + pagefile) was exhausted while cl.exe processes mapped the PCH.
+      # Fix: a fixed-size pagefile (min == max, so Windows never has to grow it under load) on D:.
+      # This runs the very script that al-cheb/configure-pagefile-action v1.4 runs (MIT license),
+      # downloaded from the pinned commit of that tag, without the Node-based action wrapper.
+      # It is the first real step on purpose: if it fails, the job fails in a minute, not after hours.
+      - name: Configure pagefile (32 GB on D:)
+        shell: powershell
+        run: |
+          $sha = 'a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708'
+          $url = "https://raw.githubusercontent.com/al-cheb/configure-pagefile-action/$sha/scripts/SetPageFileSize.ps1"
+          $script = Join-Path $env:RUNNER_TEMP 'SetPageFileSize.ps1'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $script
+          & $script -MinimumSize 32GB -MaximumSize 32GB -DiskRoot "D:"
+          if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw "Pagefile script failed with $LASTEXITCODE" }
+
+      - name: Memory report (after pagefile)
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $limit = $os.TotalVirtualMemorySize / 1MB
+          Write-Host ("Physical RAM: {0:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB))
+          Write-Host ("Commit limit (RAM + pagefile): {0:N1} GB" -f $limit)
+          if ($limit -lt 40) { Write-Warning "Commit limit is still below 40 GB: the pagefile change did not take effect." }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Same layout as official win.yml/canary.yml: TBUILD is a symlink inside the workspace
+      # and the symlink target here is D:\TBuild.
+      # prepare.py calculates the real path using realpath, so everything is built on D: and the path stays short.
+      - name: Prepare directories
+        run: |
+          mkdir D:\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild D:\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Clone Official Telegram Desktop
+        uses: actions/checkout@v4
+        with:
+          repository: 'telegramdesktop/tdesktop'
+          ref: ${{ github.event.inputs.git_ref || 'dev' }}
+          submodules: recursive
+          path: ${{ env.TBUILD }}\tdesktop
+
+      - name: First set up
+        shell: bash
+        run: |
+          DOCPATH="$TBUILD/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          # Patch CMake to avoid PDB issues
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          echo "$(sha256sum $TBUILD/tdesktop/$PREPARE_PATH | awk '{ print $1 }')" > CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "$TOOLSET" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+          # prepare.py runs git cherry-pick internally and requires a git identity
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      # ATL specific to MSVC 14.44
+      - name: Visual Studio ATL component
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $setup = Join-Path $installer 'setup.exe'
+          if (-not (Test-Path $vswhere) -or -not (Test-Path $setup)) {
+            throw "Visual Studio Installer is incomplete at $installer."
+          }
+          $toolsComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64'
+          $atlComponent = 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'
+          $path = @(& $vswhere -latest -products '*' -requires $toolsComponent -property installationPath)[0]
+          if (-not $path) {
+            throw "No Visual Studio instance provides $toolsComponent."
+          }
+          $toolset = Get-ChildItem (Join-Path $path 'VC\Tools\MSVC') -Directory `
+            | Where-Object { $_.Name -like '14.44.*' } `
+            | Sort-Object Name -Descending `
+            | Select-Object -First 1
+          if (-not $toolset) {
+            throw "The selected Visual Studio instance has no 14.44 toolset."
+          }
+          $header = Join-Path $toolset.FullName 'atlmfc\include\atlbase.h'
+          if (Test-Path $header) {
+            Write-Host "ATL is already installed for $($toolset.Name)."
+            exit 0
+          }
+          $process = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            'modify',
+            '--installPath', "`"$path`"",
+            '--add', $atlComponent,
+            '--quiet', '--norestart', '--nocache'
+          )
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Visual Studio Installer exited with $($process.ExitCode)."
+          }
+          if (-not (Test-Path $header)) {
+            throw "$atlComponent completed without installing $header."
+          }
+
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: ${{ env.TOOLSET }}
+
+      - name: Verify Visual Studio ATL component
+        shell: pwsh
+        run: |
+          Write-Host "VCToolsInstallDir = $env:VCToolsInstallDir"
+          $atlInclude = Join-Path $env:VCToolsInstallDir 'atlmfc\include'
+          $header = Join-Path $atlInclude 'atlbase.h'
+          if (-not (Test-Path $header)) {
+            throw "The selected toolset has no ATL header at $header."
+          }
+          if (($env:INCLUDE -split ';') -notcontains $atlInclude) {
+            throw "The selected toolset did not add $atlInclude to INCLUDE."
+          }
+
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: ThirdParty cache (restore)
+        id: cache-third-party
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-x64-onD-third-party-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-x64-onD-third-party-t${{ env.TOOLSET }}-
+
+      - name: Libraries cache (restore)
+        id: cache-libs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-${{ env.CACHE_KEY }}-
+            ${{ runner.os }}-x64-onD-libs-t${{ env.TOOLSET }}-
+
+      # Repair of caches saved by an older prune: the generated wallet_engine.cpp and the sources of
+      # the Rust crates (the same six checkouts that canary.yml keeps) are build inputs. Their stage
+      # keys may still be valid while the sources are gone, and prepare.py would then skip them
+      # and be unable to rebuild tdesktop_rust. Deleting the keys rebuilds only these stages.
+      # This must run before the "before" counter so that the repaired cache gets saved.
+      - name: Repair cache missing the generated Rust sources
+        shell: bash
+        run: |
+          KEYS="$LibrariesPath/cache_keys"
+          GEN="$LibrariesPath/tdesktop_rust/out/src/wallet_engine/wallet_engine.cpp"
+
+          if [ -d "$KEYS" ]; then
+            REBUILD_NEEDED=false
+            if [ -f "$KEYS/tdesktop_rust" ] && [ ! -f "$GEN" ]; then REBUILD_NEEDED=true; fi
+            for CRATE in tlottie wallet-engine tinyasr tinylid; do
+              if [ -f "$KEYS/$CRATE" ] && [ ! -f "$LibrariesPath/$CRATE/Cargo.toml" ]; then REBUILD_NEEDED=true; fi
+            done
+            for CRATE in tmath tmarkdown; do
+              if [ -f "$KEYS/$CRATE" ] && [ ! -f "$LibrariesPath/$CRATE/ffi/Cargo.toml" ]; then REBUILD_NEEDED=true; fi
+            done
+
+            if [ "$REBUILD_NEEDED" = true ]; then
+              echo "Rust sources are missing from the restored cache: forcing rebuild of the Rust stages."
+              rm -f "$KEYS/tlottie" "$KEYS/wallet-engine" "$KEYS/tinyasr" "$KEYS/tinylid" "$KEYS/tmath" "$KEYS/tmarkdown" "$KEYS/tdesktop_rust"
+            else
+              echo "Rust crates cache verified and intact."
+            fi
+          fi
+
+      - name: Count finished libraries (before)
+        id: before
+        shell: bash
+        run: echo "n=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)" >> $GITHUB_OUTPUT
+
+      - name: Build Libraries (Release only)
+        id: libs
+        timeout-minutes: 320
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Count finished libraries (after)
+        id: after
+        if: always()
+        shell: bash
+        run: |
+          N=$(ls "$LibrariesPath/cache_keys" 2>/dev/null | wc -l)
+          echo "Finished libraries: before=${{ steps.before.outputs.n }} after=$N"
+          if [ "$N" != "${{ steps.before.outputs.n }}" ]; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+          fi
+
+      # Copied verbatim from the current canary.yml: keeps wallet_engine.cpp and the six Rust crate
+      # checkouts (tlottie, wallet-engine, tinyasr, tinylid, tmath, tmarkdown), prunes their target dirs.
+      - name: Free up some disk space
+        if: always()
+        shell: bash
+        run: |
+          if [ ! -d "$LibrariesPath" ]; then
+            echo "No libraries directory at $LibrariesPath, nothing to prune."
+            exit 0
+          fi
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' -o -path '*/tinyasr/*' -o -path '*/tinylid/*' -o -path '*/tmath/*' -o -path '*/tmarkdown/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ! -path '*/tinyasr/*' ! -path '*/tinylid/*' ! -path '*/tmath/*' ! -path '*/tmarkdown/*' ')' ')' -delete
+
+      - name: ThirdParty cache (save)
+        if: success() && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
+
+      - name: Libraries cache (save)
+        if: always() && steps.after.outputs.changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
+      # PCH compiles of this size can still fail intermittently under memory pressure, and a
+      # rebuild of just the failed translation units normally succeeds. MSBuild builds
+      # incrementally, so a retry resumes where it stopped: attempt 1 uses 2 parallel projects,
+      # attempts 2 and 3 use 1. A real compile error fails all three attempts (a few extra minutes).
+      - name: Telegram Desktop Configure & Build
+        run: |
+          cd /d %TBUILD%\tdesktop\Telegram
+
+          call configure.bat ^
+            x64 ^
+            -D TDESKTOP_API_TEST=ON ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D DESKTOP_APP_ENABLE_LTO=OFF ^
+            -D DESKTOP_APP_NO_PDB=ON ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
+          if %ERRORLEVEL% neq 0 exit /b 1
+
+          set PARALLEL=2
+          set ATTEMPT=0
+
+          :build
+          set /a ATTEMPT=%ATTEMPT%+1
+          echo === Build attempt %ATTEMPT% of 3, parallel %PARALLEL% ===
+          cmake --build ..\out --config Release --parallel %PARALLEL%
+          set BUILD_RC=%ERRORLEVEL%
+          if %BUILD_RC% equ 0 goto built
+          if %ATTEMPT% geq 3 exit /b %BUILD_RC%
+          echo Build failed with code %BUILD_RC% - retrying with fewer parallel jobs. An incremental build resumes where it stopped.
+          set PARALLEL=1
+          goto build
+
+          :built
+          echo Build finished.
+
+      - name: Disk report (end)
+        if: always()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | ForEach-Object {
+            Write-Host ("{0}: free {1:N1} GB, used {2:N1} GB" -f $_.Name, ($_.Free / 1GB), ($_.Used / 1GB))
+          }
+
+      - name: Prepare Artifacts
+        shell: pwsh
+        run: |
+          $outPath = "${{ env.TBUILD }}\tdesktop\out\Release"
+          New-Item -ItemType Directory -Force -Path "release_files"
+          Move-Item "$outPath\Telegram.exe" "release_files\"
+          if (Test-Path "$outPath\Updater.exe") {
+            Move-Item "$outPath\Updater.exe" "release_files\"
+          }
+          Compress-Archive -Path "release_files\*" -DestinationPath "Telegram-Windows-x64.zip"
+
+      - name: Create Tag & GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ github.run_id }}
+          name: Telegram Desktop Build #${{ github.run_number }}
+          body: |
+            Automated Telegram Desktop Build
+            - Architecture: Windows x64
+            - Type: Release (No-LTO)
+          files: |
+            Telegram-Windows-x64.zip
+            release_files/Telegram.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
